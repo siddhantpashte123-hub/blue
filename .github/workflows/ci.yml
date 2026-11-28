@@ -17,12 +17,11 @@ jobs:
       - name: CLI smoke test
         run: |
           chmod +x blue
-          ./blue version
-          ./blue help > /dev/null
-          ./blue info
-          ./blue fetch
-          ./blue fetch --no-logo --compact
-          ./blue apps
+          for c in "version" "help" "info" "fetch" "fetch --no-logo --compact" \
+                   "apps" "ports" "user" "ssh" "services"; do
+            echo "== blue $c"
+            ./blue $c > /dev/null
+          done
           ./blue ip
           ./blue doctor || true
       - name: Installer test

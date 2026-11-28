@@ -680,6 +680,8 @@ public_ip() {
 
 blue_panel() { cmd_fetch --no-logo; }
 
+cmd_info() { cmd_fetch "$@"; }
+
 # ------------------------------------------------------------- monitoring ----
 cmd_cpu() {
   step "CPU"
@@ -1466,7 +1468,7 @@ main() {
     apps|app)                  cmd_apps ;;
     bluekvm|kvm)               cmd_app_bluekvm ;;
     vpsmanager|vpsm|noir)      cmd_app_vpsmanager ;;
-    info|sysinfo|system)       cmd_info ;;
+    info|sysinfo|system)       cmd_info "${CMD_ARGS[@]}" ;;
     doctor|check|health)       cmd_doctor ;;
     cpu)                       cmd_cpu ;;
     mem|memory|ram)            cmd_mem ;;
