@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash syntax check
+        run: |
+          bash -n blue
+          bash -n install.sh
+      - name: CLI smoke test
+        run: |
+          chmod +x blue
+          ./blue version
+          ./blue help > /dev/null
+          ./blue info
+          ./blue ip
+          ./blue doctor || true
+      - name: Installer test
+        run: |
+          sudo bash install.sh
+          blue version
+          blue --no-color help > /dev/null
