@@ -20,10 +20,15 @@ jobs:
           ./blue version
           ./blue help > /dev/null
           ./blue info
+          ./blue fetch
+          ./blue fetch --no-logo --compact
+          ./blue apps
           ./blue ip
           ./blue doctor || true
       - name: Installer test
         run: |
           sudo bash install.sh
           blue version
+          bluefetch
+          bluefetch --compact
           blue --no-color help > /dev/null

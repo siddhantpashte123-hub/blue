@@ -1,16 +1,16 @@
 # 🔵 blue — VPS ka jhatpat toolkit
 
 Ek hi command se poora VPS manage karo. `blue` ek chhota (single-file) bash CLI hai jo
-naye VPS pe boring setup kaam — update, install, monitoring, firewall, docker, speedtest —
-sab `blue <something>` me convert kar deta hai.
+naye VPS pe boring setup kaam — update, install, monitoring, firewall, docker, speedtest,
+one-click app installers — sab `blue <something>` me convert kar deta hai.
+
+Aur apna **`bluefetch`** — neofetch se behtar system panel, bina kuch install kiye. 💙
 
 ```bash
+bluefetch        # premium system panel (blue ka apna fetch)
 blue update      # apt update + upgrade
-blue neofetch    # neofetch install + chalao
-blue doctor      # server ki health check
+blue doctor      # server health check
 ```
-
-No dependencies. No Python. No Node. Sirf bash. 💙
 
 ---
 
@@ -20,7 +20,7 @@ No dependencies. No Python. No Node. Sirf bash. 💙
 curl -fsSL https://raw.githubusercontent.com/siddhantpashte123-hub/blue/main/install.sh | sudo bash
 ```
 
-Bas. `blue` install ho jaata hai aur `/usr/local/bin/blue` pe ready hota hai.
+`blue` aur `bluefetch` dono install ho jaate hain (`/usr/local/bin/`).
 
 <details>
 <summary><b>Git clone se install (offline / bina curl pipe)</b></summary>
@@ -50,12 +50,70 @@ sudo blue self-update
 
 ---
 
-## 🚀 Turant try karo
+## ✨ bluefetch
+
+`neofetch` ka modern, fast replacement — blue ke andar hi built-in. Kuch install nahi,
+koi dependency nahi, bas chalao:
+
+```
+  ██████╗ ██╗     ██╗   ██╗███████╗      user@vps
+  ██╔══██╗██║     ██║   ██║██╔════╝      ─────────────
+  ██████╔╝██║     ██║   ██║█████╗        OS         Debian GNU/Linux 12 x86_64
+  ██╔══██╗██║     ██║   ██║██╔══╝        Kernel     6.1.0-18-amd64
+  ██████╔╝███████╗╚██████╔╝███████╗      Uptime     3h 12m · load 0.08
+  ╚═════╝ ╚══════╝ ╚═════╝ ╚══════╝      Shell      bash
+      b l u e f e t c h   ·   v2.0.0     Terminal   xterm-256color (ssh)
+                                         Packages   412 dpkg
+                                         CPU        Intel Xeon @ 2.60GHz (4 cores)
+                                         Memory     ████░░░░░░░░ 1.4 GiB / 7.8 GiB  18%
+                                         Swap       █░░░░░░░░░░░ 64 MiB / 2.0 GiB  3%
+                                         Disk /     ██░░░░░░░░░░ 8.1 GiB / 40 GiB  20%
+                                         Network    eth0 · 10.0.0.5
+                                         Docker     2 running
+
+                                         ██ ██ ██ ██ ██ ██ ██ ██  (color palette)
+                                         blue v2.0.0
+```
+
+| Flag | Kya karta hai |
+|---|---|
+| `bluefetch` | full panel (logo + info) |
+| `bluefetch --net` | public IP bhi dikhao |
+| `bluefetch --no-logo` | sirf info |
+| `bluefetch --compact` | ek column, compact |
+
+Aliases:: `blue fetch`, `blue info`, `bluefetch`
+
+**Kyun better hai neofetch se?**
+
+- 100% bash — install karne ke liye kuch nahi chahiye, `git`/`python` ki zaroorat nahi
+- Colored usage bars (RAM / swap / disk) — ek nazar me pata chal jaata hai kya full ho raha hai
+- Docker containers, terminal, SSH flag — server ke liye zaroori cheezein built-in
+- Har distro pe chalta hai (Debian/Ubuntu/Fedora/Arch/Alpine)
+- Blue ka gradient logo, aur `--no-color` / non-TTY pe saaf plain text
+
+---
+
+## 📦 One-shot App Installers
 
 ```bash
-blue            # interactive menu (beginner friendly)
-blue info       # system panel (built-in neofetch jaisa)
-blue help       # saare commands
+blue apps                    # available apps
+sudo blue install bluekvm    # bluekvm (KVM / VPS panel)
+sudo blue install vpsmanager # vpsmanager (VPS deploy manager)
+```
+
+| App | Kya install hota hai | Source |
+|---|---|---|
+| `bluekvm` | KVM / VPS panel installer | `siddhantpashte123-hub/BKUEKVM-` |
+| `vpsmanager` | VPS deploy manager (noir installer) | `siddhantpashte123-hub/vps-deploy-ment` |
+
+Andar kya hota hai: installer download → sandbox check → `bash` se run. Fail hone pe poora
+log dikhta hai, chup-chaap fail nahi hota.
+
+```bash
+# andar-andar yahi chalta hai:
+# bluekvm   : curl https://raw.githubusercontent.com/siddhantpashte123-hub/BKUEKVM-/main/installer/install.sh | bash
+# vpsmanager: curl .../vps-deploy-ment/main/install.sh -o /tmp/noir-install.sh && sudo bash /tmp/noir-install.sh
 ```
 
 ---
@@ -67,11 +125,11 @@ blue help       # saare commands
 |---|---|
 | `blue update` | package list refresh + upgrade (`apt update` + `apt upgrade`) |
 | `blue upgrade` | full / dist-upgrade |
-| `blue install <pkg...>` | koi bhi package install (`blue install nginx git`) |
+| `blue install <pkg...>` | package **ya app** install (`blue install nginx git`, `blue install bluekvm`) |
 | `blue remove <pkg...>` | package remove |
 | `blue search <term>` | package search |
-| `blue neofetch` | neofetch install karke chalao (na mile to fastfetch → built-in panel) |
-| `blue info` | system info panel |
+| `blue neofetch` | neofetch install karke chalao |
+| `blue fetch` | bluefetch — built-in premium panel |
 
 ### 🖥️ SYSTEM
 | Command | Kya karta hai |
@@ -80,91 +138,84 @@ blue help       # saare commands
 | `blue cpu` | load + top CPU processes |
 | `blue mem` | RAM usage + top RAM users |
 | `blue disk` | disk usage + bade folders |
-| `blue ports` | kaun se port khule hain (`ss -tulpn`) |
+| `blue ports` | khule hue ports (`ss -tulpn`) |
 | `blue services` | failed systemd services |
 | `blue logs [service]` | journal logs (`blue logs nginx`) |
 | `blue top` | htop (auto install) |
 | `blue clean` | cache + purane logs + docker junk clean |
-| `blue swap 2G` | swapfile banao (size: `512M`, `1G`, `4G`) |
+| `blue swap 2G` | swapfile banao |
 | `blue time Asia/Kolkata` | timezone set |
 | `blue hostname myvps` | hostname change |
 | `blue user add rahul` | sudo user banao |
 | `blue user del rahul` | user hatao |
 | `blue backup /etc` | tar.gz backup (`/root/blue-backups/`) |
-| `blue reboot` | safe reboot (confirm ke saath) |
+| `blue reboot` | safe reboot |
 
 ### 🌐 NETWORK
 | Command | Kya karta hai |
 |---|---|
-| `blue ip` | private + public IP, gateway, SSH line |
-| `blue speedtest` | Ookla speedtest install + run |
-| `blue bench` | disk read/write + network download benchmark |
+| `blue ip` | private + public IP, gateway |
+| `blue speedtest` | Ookla speedtest |
+| `blue bench` | disk read/write + network benchmark |
 | `blue ping google.com` | ping test |
-| `blue portcheck 1.2.3.4 80` | remote port khula hai ya nahi |
-| `blue dns example.com` | A / AAAA / MX / NS / TXT records |
+| `blue portcheck 1.2.3.4 80` | remote port check |
+| `blue dns example.com` | A / AAAA / MX / NS / TXT |
 | `blue trace google.com` | traceroute |
 | `blue bbr` | BBR + fq tuning (speed boost) |
 
 ### 🔒 SECURITY
 | Command | Kya karta hai |
 |---|---|
-| `blue firewall status` | ufw status |
-| `blue firewall on` | ufw enable (22/tcp allow ke saath) |
+| `blue firewall status|on|off` | ufw control |
 | `blue firewall allow 8080` | port allow |
 | `blue firewall deny 3306` | port block |
-| `blue ssh` | SSH info (port, root login, password auth) |
-| `blue ssh harden` | key-only login (root key hona zaroori hai) |
-| `blue ssh port 2222` | SSH port change + firewall allow |
-| `blue fail2ban` | brute-force protection install + enable |
+| `blue ssh` | SSH info |
+| `blue ssh harden` | key-only login |
+| `blue ssh port 2222` | SSH port change |
+| `blue fail2ban` | brute-force protection |
 
 ### 📦 STACKS
 | Command | Kya karta hai |
 |---|---|
-| `blue docker` | Docker + compose plugin + user ko docker group me |
-| `blue node` | Node.js LTS (default 22, ya `blue node 20`) |
-| `blue python` | python3 + pip + venv + build-essential |
+| `blue docker` | Docker + compose plugin |
+| `blue node` | Node.js LTS (default 22, `blue node 20`) |
+| `blue python` | python3 + pip + venv |
 | `blue nginx` | nginx install + enable |
-| `blue tools` | essentials: git, curl, htop, nano, jq, tmux, neofetch... |
+| `blue tools` | git, curl, htop, nano, jq, tmux, neofetch... |
 
 ### ⚙️ MISC
 | Command | Kya karta hai |
 |---|---|
-| `blue menu` | interactive menu |
-| `blue version` | version |
+| `blue` / `blue menu` | interactive menu (dashboard ke saath) |
+| `blue apps` | app installers ki list |
 | `blue self-update` | latest blue |
-| `blue help` | help screen |
+| `blue version` / `blue help` | version / help |
 
-**Flags:** `-y` / `--yes` (bina puche chalao), `--no-color`, `-h`, `-v`
-
-```bash
-sudo blue update -y
-sudo blue install nginx git -y
-```
+**Flags:** `-y` / `--yes`, `--no-color`, `-h`, `-v`
 
 ---
 
 ## 🧠 Design notes
 
-- **Distro-agnostic:** `apt`, `dnf`, `yum`, `pacman`, `apk`, `zypper` — sab detect hote hain.
-- **Safety first:** har destructive kaam se pehle confirm, `-y` se skip. Config change se pehle `.bak` backup.
-- **Fail-soft:** jo cheez distro pe available nahi hai, uske liye fallback (jaise `neofetch` → `fastfetch` → built-in panel).
-- **No bloat:** ek bash file, koi runtime dependency nahi. Chaho to padh lo, chaho to badal do.
+- **Distro-agnostic:** `apt`, `dnf`, `yum`, `pacman`, `apk`, `zypper`.
+- **Premium feel:** gradient logo, spinners, colored bars, `✓ / ✗ / ▸` states, timing (`(7s)`).
+- **Safety first:** har destructive kaam se pehle confirm; config change se pehle `.bak` backup.
+- **Fail-soft:** jo distro pe nahi hai uska fallback (neofetch → fastfetch → bluefetch).
+- **No bloat:** ek bash file, zero runtime dependency.
 
-> ⚠️ `blue ssh harden` aur `blue ssh port` jaise commands apni SSH access badal dete hain —
-> pehle apni key test karo, warna lock-out ho sakta hai. Har command config backup banata hai.
+> ⚠️ `blue ssh harden` / `blue ssh port` SSH access badal dete hain — pehle key test karo.
+> Har change se pehle config backup banta hai.
 
 ---
 
 ## 🧩 Apna command add karna
-
-`blue` file kholo, ek function banao aur `main()` ke `case` me ek line add kar do:
 
 ```bash
 cmd_hello() {
   step "Hello"
   ok "Namaste ${1:-duniya} 👋"
 }
-# main() me:
+# main() ke case me:
 #   hello)  cmd_hello "${CMD_ARGS[@]}" ;;
 ```
 
@@ -178,11 +229,11 @@ blue hello rahul
 
 | Problem | Fix |
 |---|---|
-| `blue: command not found` | `hash -r`, ya naya shell kholo (`/usr/local/bin` PATH me hona chahiye) |
+| `blue: command not found` | `hash -r` ya naya shell kholo |
 | `permission denied` | system commands ke liye `sudo blue ...` |
-| neofetch install nahi ho raha | naye Debian me neofetch hata diya gaya hai — `blue info` built-in panel use karti hai |
+| `bluefetch` colors nahi | 256-color terminal use karo, ya `--no-color` |
 | public IP `N/A` | server ka outbound HTTP blocked hai |
-| speedtest download fail | `curl` blocked — official repo route automatic try hota hai |
+| app installer fail | URL check karo: `blue apps` (log install ke baad dikhta hai) |
 
 ---
 

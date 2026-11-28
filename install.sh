@@ -13,6 +13,7 @@ BASE_URL="${BLUE_BASE_URL:-https://raw.githubusercontent.com/${REPO}/${BRANCH}}"
 PREFIX="${BLUE_PREFIX:-/usr/local/bin}"
 BIN="blue"
 TARGET="${PREFIX}/${BIN}"
+BFETCH="${PREFIX}/bluefetch"
 TMP_DL=""
 
 B=$'\e[1m'; D=$'\e[2m'; R=$'\e[0m'
@@ -94,6 +95,10 @@ uninstall() {
   else
     warn "$TARGET pehle se installed nahi tha."
   fi
+  if [[ -f "$BFETCH" ]]; then
+    rm -f "$BFETCH"
+    ok "Removed: $BFETCH"
+  fi
   rm -rf /root/blue-backups 2>/dev/null || true
   ok "blue uninstall ho gaya."
   exit 0
@@ -134,7 +139,27 @@ TMP_DL="" ;;
   say "3/4  Install → $TARGET"
   mkdir -p "$PREFIX"
   install -m 0755 "$TMP_DL" "$TARGET"
-  ok "installed"
+  ok "installed blue"
+
+  # bluefetch — standalone fetch command
+  local self_dir bf_local
+  self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo .)"
+  bf_local="${self_dir}/bluefetch"
+  if [[ -x "$bf_local" ]]; then
+    install -m 0755 "$bf_local" "$BFETCH"
+  else
+    cat > "$BFETCH" <<'WRAP'
+#!/usr/bin/env bash
+if command -v blue >/dev/null 2>&1; then exec blue fetch "$@"; fi
+for p in /usr/local/bin/blue /usr/bin/blue "${HOME:-/root}/.local/bin/blue"; do
+  [[ -x "$p" ]] && exec "$p" fetch "$@"
+done
+echo "bluefetch: 'blue' nahi mila. Pehle blue install karo." >&2
+exit 1
+WRAP
+    chmod 0755 "$BFETCH"
+  fi
+  ok "installed bluefetch"
 
   say "4/4  Verify"
   if "$TARGET" version >/dev/null 2>&1; then
@@ -146,11 +171,12 @@ TMP_DL="" ;;
   say ""
   say "${B}${GREEN}Ho gaya! 🎉${R}  ab terminal me try karo:"
   say ""
+  say "    ${B}bluefetch${R}         ${D}# premium system panel${R}"
   say "    ${B}blue${R}              ${D}# interactive menu${R}"
-  say "    ${B}blue info${R}         ${D}# system panel${R}"
   say "    ${B}blue update${R}       ${D}# apt update + upgrade${R}"
   say "    ${B}blue neofetch${R}     ${D}# neofetch install + run${R}"
   say "    ${B}blue doctor${R}       ${D}# health check${R}"
+  say "    ${B}blue apps${R}         ${D}# bluekvm / vpsmanager installers${R}"
   say "    ${B}blue help${R}         ${D}# saare commands${R}"
   say ""
   say "${D}Uninstall: curl -fsSL ${BASE_URL}/install.sh | sudo bash -s -- --uninstall${R}"
