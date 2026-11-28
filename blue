@@ -1,0 +1,1509 @@
+#!/usr/bin/env bash
+# ==============================================================================
+#  blue — VPS ka jhatpat toolkit  (one CLI, sab kaam)
+#  Repo   : https://github.com/siddhantpashte123-hub/blue
+#  Usage  : blue help
+#  License: MIT
+# ==============================================================================
+set -o pipefail
+
+VERSION="2.0.0"
+REPO="siddhantpashte123-hub/blue"
+BRANCH="main"
+RAW="https://raw.githubusercontent.com/${REPO}/${BRANCH}"
+
+ASSUME_YES=0
+ARGS=()
+CMD_ARGS=()
+PM=""
+SUDO=""
+BACKUP_DIR="/root/blue-backups"
+
+# ------------------------------------------------------------------ colors ---
+init_colors() {
+  if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-x}" != "dumb" ]]; then
+    B=$'\e[1m'; D=$'\e[2m'; R=$'\e[0m'
+    BLUE=$'\e[38;5;39m'; CYAN=$'\e[38;5;45m'; GREEN=$'\e[32m'
+    YELLOW=$'\e[33m'; RED=$'\e[31m'; MAG=$'\e[35m'
+  else
+    B=""; D=""; R=""; BLUE=""; CYAN=""; GREEN=""; YELLOW=""; RED=""; MAG=""
+  fi
+}
+
+# ------------------------------------------------------------------ output ---
+die()  { printf '%s✗%s %s\n' "$RED" "$R" "$*" >&2; exit 1; }
+err()  { printf '%s✗%s %s\n' "$RED" "$R" "$*" >&2; }
+ok()   { printf '%s✓%s %s\n' "$GREEN" "$R" "$*"; }
+warn() { printf '%s!%s %s\n' "$YELLOW" "$R" "$*"; }
+info() { printf '%s→%s %s\n' "$CYAN" "$R" "$*"; }
+note() { printf '%s%s%s\n' "$D" "$*" "$R"; }
+step() { printf '\n%s▸ %s%s\n' "$BLUE$B" "$*" "$R"; }
+hr()   { printf '%s%s%s\n' "$D" "$(printf '─%.0s' $(seq 1 62))" "$R"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+confirm() {
+  local msg="${1:-Continue?}" ans
+  if (( ASSUME_YES )); then
+    note "(auto-yes) $msg"
+    return 0
+  fi
+  if [[ ! -t 0 ]]; then
+    warn "Non-interactive shell — skip: $msg  (use -y to force)"
+    return 1
+  fi
+  printf '%s?%s %s [y/N] ' "$YELLOW" "$R" "$msg"
+  read -r ans || return 1
+  [[ "$ans" =~ ^([yY]|yes|YES|haan|ha)$ ]]
+}
+
+# --------------------------------------------------------------- utilities ---
+as_root() { if [[ -n "$SUDO" ]]; then $SUDO "$@"; else "$@"; fi; }
+
+is_root() { [[ "${EUID:-$(id -u)}" -eq 0 ]]; }
+
+setup_privileges() {
+  if is_root; then SUDO=""; return 0; fi
+  if have sudo; then SUDO="sudo"; else SUDO=""; fi
+}
+
+need_root() {
+  if is_root; then SUDO=""; return 0; fi
+  if have sudo; then SUDO="sudo"; return 0; fi
+  die "Iske liye root chahiye. 'sudo blue ${1:-}' try karo."
+}
+
+require_root() {
+  is_root && return 0
+  have sudo && return 0
+  die "Ye command root ke bina nahi chalegi. server pe 'sudo blue ...' use karo."
+}
+
+detect_pm() {
+  if   have apt-get; then PM="apt"
+  elif have dnf;     then PM="dnf"
+  elif have yum;     then PM="yum"
+  elif have pacman;  then PM="pacman"
+  elif have apk;     then PM="apk"
+  elif have zypper;  then PM="zypper"
+  else PM="unknown"
+  fi
+}
+
+pretty_os() {
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    printf '%s' "${PRETTY_NAME:-${NAME:-Linux}}"
+  else
+    printf 'Linux'
+  fi
+}
+
+arch_name() {
+  case "$(uname -m)" in
+    x86_64|amd64)   echo "x86_64" ;;
+    aarch64|arm64)  echo "aarch64" ;;
+    armv7l|armv7)   echo "armv7l" ;;
+    *)              uname -m ;;
+  esac
+}
+
+# --------------------------------------------------------- package manager ---
+pkg_refresh() {
+  case "$PM" in
+    apt)    as_root env DEBIAN_FRONTEND=noninteractive apt-get update -y ;;
+    dnf|yum) as_root "$PM" makecache -y || true ;;
+    pacman) as_root pacman -Sy --noconfirm ;;
+    apk)    as_root apk update ;;
+    zypper) as_root zypper --non-interactive refresh ;;
+    *)      warn "Package manager detect nahi hua."; return 1 ;;
+  esac
+}
+
+pkg_install() {
+  [[ $# -gt 0 ]] || { err "Package name do."; return 1; }
+  case "$PM" in
+    apt)    as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+              -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@" ;;
+    dnf|yum) as_root "$PM" install -y "$@" ;;
+    pacman) as_root pacman -S --noconfirm --needed "$@" ;;
+    apk)    as_root apk add "$@" ;;
+    zypper) as_root zypper --non-interactive install "$@" ;;
+    *)      err "Package manager nahi mila."; return 1 ;;
+  esac
+}
+
+pkg_remove() {
+  [[ $# -gt 0 ]] || { err "Package name do."; return 1; }
+  case "$PM" in
+    apt)    as_root env DEBIAN_FRONTEND=noninteractive apt-get remove -y "$@" ;;
+    dnf|yum) as_root "$PM" remove -y "$@" ;;
+    pacman) as_root pacman -Rns --noconfirm "$@" ;;
+    apk)    as_root apk del "$@" ;;
+    zypper) as_root zypper --non-interactive remove "$@" ;;
+    *)      return 1 ;;
+  esac
+}
+
+pkg_has() {
+  case "$PM" in
+    apt)    apt-cache show "$1" >/dev/null 2>&1 ;;
+    dnf|yum) "$PM" -q list "$1" >/dev/null 2>&1 ;;
+    pacman) pacman -Si "$1" >/dev/null 2>&1 ;;
+    apk)    apk info -e "$1" >/dev/null 2>&1 || apk search -q "$1" >/dev/null 2>&1 ;;
+    zypper) zypper --non-interactive info "$1" >/dev/null 2>&1 ;;
+    *)      return 1 ;;
+  esac
+}
+
+ensure_pkg() {  # ensure_pkg <bin> <pkg|alt-pkg|...>
+  local bin="$1"; shift
+  have "$bin" && return 0
+  pkg_refresh >/dev/null 2>&1 || true
+  local p
+  for p in "$@"; do
+    pkg_has "$p" || continue
+    info "Installing $p ..."
+    pkg_install "$p" >/dev/null 2>&1 || true
+    have "$bin" && return 0
+  done
+  have "$bin" && return 0
+  err "Install fail: $*"
+  return 1
+}
+
+# --------------------------------------------------------------- branding ----
+LOGO_LINES=(
+'  ██████╗ ██╗     ██╗   ██╗███████╗'
+'  ██╔══██╗██║     ██║   ██║██╔════╝'
+'  ██████╔╝██║     ██║   ██║█████╗'
+'  ██╔══██╗██║     ██║   ██║██╔══╝'
+'  ██████╔╝███████╗╚██████╔╝███████╗'
+'  ╚═════╝ ╚══════╝ ╚═════╝ ╚══════╝'
+)
+LOGO_TAG='        b l u e f e t c h   ·   v'"${VERSION}"
+GRADIENT=(33 39 45 51 45 39)
+
+# print_gradient <text> — left→right blue→cyan gradient
+print_gradient() {
+  local line="$1" n=${#1} i idx ch
+  if [[ -z "$BLUE" ]]; then printf '%s' "$line"; return 0; fi
+  (( n == 0 )) && return 0
+  for (( i=0; i<n; i++ )); do
+    ch="${line:i:1}"
+    if [[ "$ch" == " " ]]; then printf ' '; continue; fi
+    idx=$(( i * ${#GRADIENT[@]} / n ))
+    (( idx >= ${#GRADIENT[@]} )) && idx=$(( ${#GRADIENT[@]} - 1 ))
+    printf '\e[38;5;%sm%s' "${GRADIENT[$idx]}" "$ch"
+  done
+  printf '%s' "$R"
+}
+
+logo() {
+  local line
+  for line in "${LOGO_LINES[@]}"; do
+    print_gradient "$line"
+    printf '\n'
+  done
+  printf '%s%s%s\n' "$D" "$LOGO_TAG" "$R"
+}
+
+# ------------------------------------------------------------ ui helpers -----
+ui_section() {  # ui_section <TITLE>
+  local t="$1" pad=$(( 56 - ${#1} ))
+  (( pad < 4 )) && pad=4
+  printf '\n  %s▍%s %s%s%s %s%s%s\n' "$BLUE" "$R" "$B$CYAN" "$t" "$R" "$D" "$(printf '─%.0s' $(seq 1 "$pad"))" "$R"
+}
+
+row() { printf '   %s%-26s%s %s\n' "$CYAN" "$1" "$R" "$2"; }
+
+# bar <percent> [width] — colored usage bar
+bar() {
+  local pct="${1:-0}" w="${2:-10}" filled i out="" col=""
+  (( pct < 0 )) && pct=0
+  (( pct > 100 )) && pct=100
+  filled=$(( pct * w / 100 ))
+  if (( pct >= 85 )); then col="$RED"; elif (( pct >= 65 )); then col="$YELLOW"; else col="$GREEN"; fi
+  for (( i=0; i<w; i++ )); do
+    if (( i < filled )); then out+="${col}█"; else out+="${D}░"; fi
+  done
+  printf '%s%s' "$out" "$R"
+}
+
+# run_task <label> <cmd...> — spinner ke saath chalao (safe ho tabhi)
+run_task() {
+  local label="$1"; shift
+  local rc idx frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' log pid i=0 t0
+  local can_spin=1
+  if [[ ! -t 1 ]]; then can_spin=0; fi
+  if [[ -n "$SUDO" ]] && ! sudo -n true 2>/dev/null; then can_spin=0; fi
+  if (( can_spin == 0 )); then
+    printf '  %s▸%s %s\n' "$CYAN" "$R" "$label"
+    "$@"
+    return $?
+  fi
+  log=$(mktemp)
+  t0=$(date +%s)
+  "$@" >"$log" 2>&1 &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    idx=$(( i % 10 ))
+    printf '\r  %s%s%s %s   ' "$BLUE" "${frames:idx:1}" "$R" "$label"
+    i=$(( i + 1 ))
+    sleep 0.08
+  done
+  wait "$pid"; rc=$?
+  printf '\r\033[K'
+  if (( rc == 0 )); then
+    printf '  %s✓%s %s %s(%ss)%s\n' "$GREEN" "$R" "$label" "$D" "$(( $(date +%s) - t0 ))" "$R"
+  else
+    printf '  %s✗%s %s\n' "$RED" "$R" "$label"
+    [[ -s "$log" ]] && tail -n 12 "$log" | sed 's/^/     /'
+  fi
+  rm -f "$log"
+  return $rc
+}
+
+# =============================================================== COMMANDS ====
+
+cmd_help() {
+  logo
+  printf '\n  %sblue%s %sv%s  %s· VPS ka jhatpat toolkit ·%s  %s%s%s\n' \
+    "$B$BLUE" "$R" "$B" "$VERSION" "$D" "$R$D" "$D" "github.com/$REPO" "$R"
+
+  ui_section "GETTING STARTED"
+  row "blue"                    "interactive menu (beginner friendly)"
+  row "bluefetch"              "premium system panel  (alias: blue fetch)"
+  row "blue doctor"            "server health check"
+  row "blue update"            "apt update + upgrade"
+
+  ui_section "CORE"
+  row "blue update"            "package lists refresh + upgrade"
+  row "blue upgrade"           "full / dist-upgrade"
+  row "blue install <pkg...>"  "packages ya apps install karo"
+  row "blue remove <pkg...>"   "package remove"
+  row "blue search <term>"     "package search"
+  row "blue neofetch"          "neofetch install + run"
+  row "blue fetch"             "bluefetch — premium system panel"
+
+  ui_section "SYSTEM"
+  row "blue doctor"            "disk, RAM, swap, services, firewall, updates"
+  row "blue cpu / mem / disk"  "turant resource status"
+  row "blue ports"             "khule hue ports (ss -tulpn)"
+  row "blue services"          "failed services"
+  row "blue logs [service]"    "journal logs"
+  row "blue top"               "htop install + run"
+  row "blue clean"             "cache, logs, docker junk — space free"
+  row "blue swap <size>"       "swapfile banao (blue swap 2G)"
+  row "blue time <Zone>"       "timezone set"
+  row "blue hostname <name>"   "hostname change"
+  row "blue user add|del <n>"  "sudo user banao / hatao"
+  row "blue backup [path]"     "tar.gz backup"
+  row "blue reboot"            "safe reboot"
+
+  ui_section "NETWORK"
+  row "blue ip"                "private + public IP"
+  row "blue speedtest"         "Ookla speedtest"
+  row "blue bench"             "disk + network benchmark"
+  row "blue ping <host>"       "ping test"
+  row "blue portcheck <h> <p>" "remote port check"
+  row "blue dns <domain>"      "A / MX / NS / TXT"
+  row "blue trace <host>"      "traceroute"
+  row "blue bbr"               "BBR + fq speed tuning"
+
+  ui_section "SECURITY"
+  row "blue firewall status"   "ufw status"
+  row "blue firewall on|off"   "firewall enable / disable"
+  row "blue firewall allow <p>" "port allow"
+  row "blue ssh"               "SSH info"
+  row "blue ssh harden"        "key-only login"
+  row "blue ssh port <n>"      "SSH port change"
+  row "blue fail2ban"          "brute-force protection"
+
+  ui_section "STACKS"
+  row "blue docker"            "Docker + compose plugin"
+  row "blue node [major]"      "Node.js LTS (default 22)"
+  row "blue python"            "python3 + pip + venv"
+  row "blue nginx"             "nginx web server"
+  row "blue tools"             "git, curl, htop, nano, jq, tmux..."
+
+  ui_section "APPS  (third-party one-shot installers)"
+  row "blue apps"              "available apps ki list"
+  row "blue install bluekvm"   "KVM / VPS panel installer"
+  row "blue install vpsmanager" "VPS deploy manager installer"
+
+  ui_section "MISC"
+  row "blue menu"              "interactive menu"
+  row "blue self-update"       "blue ko latest version pe update"
+  row "blue version"           "version"
+  row "blue help"              "ye screen"
+
+  printf '\n  %sflags%s   -y/--yes   --no-color   -h/--help   -v/--version\n' "$B$BLUE" "$R"
+  printf '  %sexamples%s\n' "$B$BLUE" "$R"
+  printf '   %sbluefetch --net%s        %s# public IP ke saath%s\n' "$CYAN" "$R" "$D" "$R"
+  printf '   %ssudo blue update -y%s    %s# bina puche update%s\n' "$CYAN" "$R" "$D" "$R"
+  printf '   %ssudo blue install bluekvm%s %s# one-shot app install%s\n\n' "$CYAN" "$R" "$D" "$R"
+}
+
+cmd_version() { printf 'blue %s\n' "$VERSION"; }
+
+# -------------------------------------------------------------- core: pkg ----
+cmd_update() {
+  require_root
+  need_root
+  [[ "$PM" == "unknown" ]] && die "Package manager nahi mila."
+  step "Package lists refresh"
+  run_task "apt-get update" pkg_refresh || die "Refresh fail hua."
+  ok "Lists updated."
+
+  local up
+  case "$PM" in
+    apt) up=$(apt-get -s upgrade 2>/dev/null | grep -c '^Inst ' || true) ;;
+    *)   up="" ;;
+  esac
+  [[ -n "$up" ]] && info "$up package(s) upgradable."
+
+  if confirm "Upgrade bhi kar dun? (recommended)"; then
+    step "Upgrading packages"
+    local _up=(true)
+    case "$PM" in
+      apt) _up=(env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+             -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold) ;;
+      dnf|yum) _up=("$PM" upgrade -y) ;;
+      pacman)  _up=(pacman -Su --noconfirm) ;;
+      apk)     _up=(apk upgrade) ;;
+      zypper)  _up=(zypper --non-interactive update) ;;
+    esac
+    run_task "Upgrading packages" as_root "${_up[@]}" \
+      && ok "Upgrade complete." || warn "Upgrade kuch warnings ke saath khatam hua."
+  else
+    note "Sirf lists update ki gayi."
+  fi
+}
+
+cmd_upgrade() {
+  require_root; need_root
+  [[ "$PM" == "unknown" ]] && die "Package manager nahi mila."
+  step "Full upgrade"
+  case "$PM" in
+    apt) as_root env DEBIAN_FRONTEND=noninteractive apt-get update -y && \
+         as_root env DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y \
+           -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold ;;
+    dnf) as_root dnf upgrade -y --refresh ;;
+    yum) as_root yum update -y ;;
+    pacman) as_root pacman -Syu --noconfirm ;;
+    apk) as_root apk update && as_root apk upgrade ;;
+    zypper) as_root zypper --non-interactive update --allow-vendor-change ;;
+  esac && ok "Full upgrade done." || warn "Upgrade warnings ke saath khatam hua."
+}
+
+cmd_install() {
+  [[ $# -gt 0 ]] || die "Usage: blue install <pkg...>  |  blue install <app>"
+  case "${1,,}" in
+    bluekvm|kvm|bkuekvm)                     cmd_app_bluekvm;    return ;;
+    vpsmanager|vpsm|noir|vps-deploy|vpsdeploy) cmd_app_vpsmanager; return ;;
+  esac
+  require_root; need_root
+  step "Installing: $*"
+  run_task "Package lists refresh" pkg_refresh || true
+  run_task "Installing $*" pkg_install "$@" \
+    && ok "Installed: $*" || die "Install fail: $*"
+}
+
+cmd_remove() {
+  require_root; need_root
+  [[ $# -gt 0 ]] || die "Usage: blue remove <pkg...>"
+  confirm "Remove: $* ?" || return 0
+  pkg_remove "$@" && ok "Removed: $*" || die "Remove fail."
+}
+
+cmd_search() {
+  [[ $# -gt 0 ]] || die "Usage: blue search <term>"
+  case "$PM" in
+    apt) apt-cache search "$*" | head -40 ;;
+    dnf) dnf search "$*" ;;
+    yum) yum search "$*" ;;
+    pacman) pacman -Ss "$*" ;;
+    apk) apk search "$*" ;;
+    zypper) zypper search "$*" ;;
+    *) die "Package manager nahi mila." ;;
+  esac
+}
+
+cmd_neofetch() {
+  step "neofetch"
+  note "Tip: 'blue fetch' (bluefetch) — premium panel, bina kuch install kiye."
+  if have neofetch; then
+    ok "neofetch pehle se installed hai — chala rahe hain:"
+    echo
+    neofetch
+    return 0
+  fi
+  require_root; need_root
+  pkg_refresh >/dev/null 2>&1 || true
+  if pkg_has neofetch && pkg_install neofetch; then
+    ok "neofetch install ho gaya."
+    echo
+    neofetch && return 0
+  fi
+  warn "neofetch is distro ke repo me nahi mila (naye Debian me hata diya gaya hai)."
+
+  if have fastfetch || { pkg_install fastfetch && have fastfetch; }; then
+    ok "fastfetch install kiya (neofetch ka modern replacement):"
+    echo
+    fastfetch 2>/dev/null || blue_panel
+    return 0
+  fi
+
+  warn "fastfetch bhi nahi mila — blue ka built-in panel dikha rahe hain:"
+  echo
+  blue_panel
+}
+
+# ------------------------------------------------------- bluefetch ----------
+FETCH_INFO=()
+
+info_row() {  # info_row <label> <value>
+  FETCH_INFO+=("$(printf '%s%-10s%s %s' "$CYAN" "$1" "$R" "$2")")
+}
+
+pkg_count() {
+  local n=""
+  if have dpkg-query; then
+    n=$(dpkg-query -f '.\n' -W 2>/dev/null | wc -l); printf '%s dpkg' "$((n))"
+  elif have rpm; then
+    n=$(rpm -qa 2>/dev/null | wc -l); printf '%s rpm' "$((n))"
+  elif have pacman; then
+    n=$(pacman -Qq 2>/dev/null | wc -l); printf '%s pacman' "$((n))"
+  elif have apk; then
+    n=$(apk info 2>/dev/null | wc -l); printf '%s apk' "$((n))"
+  else printf '-'
+  fi
+}
+
+# bluefetch — blue ka apna premium system fetch
+cmd_fetch() {
+  local show_logo=1 net=0 compact=0 a
+  for a in "$@"; do
+    case "$a" in
+      --no-logo|-l) show_logo=0 ;;
+      --net|-n)     net=1 ;;
+      --compact|-c) compact=1; show_logo=0 ;;
+      -h|--help|-*)
+        printf 'Usage: blue fetch [--no-logo] [--net] [--compact]\n'
+        return 0 ;;
+    esac
+  done
+
+  local user host os kernel arch up load sh_name term pkgs cpu cores
+  local mem_t mem_a used pct swap_t swap_f
+  local dt du dp iface lip pub dock
+  user="${USER:-$(id -un 2>/dev/null || echo user)}"
+  host=$(hostname 2>/dev/null || echo '-')
+  os=$(pretty_os)
+  kernel=$(uname -r)
+  arch=$(uname -m)
+  up=$(fmt_uptime "$(awk '{print $1}' /proc/uptime 2>/dev/null || echo 0)")
+  load=$(awk '{print $1}' /proc/loadavg 2>/dev/null)
+  sh_name=$(basename "${SHELL:-sh}")
+  term="${TERM:-?}"
+  [[ -n "${SSH_CONNECTION:-}" ]] && term="$term (ssh)"
+  [[ -n "${TMUX:-}" ]] && term="$term (tmux)"
+  pkgs=$(pkg_count)
+
+  cpu=$(awk -F': ' '/^model name/ {print $2; exit}' /proc/cpuinfo 2>/dev/null)
+  [[ -z "$cpu" ]] && cpu=$(awk -F': ' '/^Hardware|^cpu model/ {print $2; exit}' /proc/cpuinfo 2>/dev/null)
+  [[ -z "$cpu" ]] && cpu="$(uname -p 2>/dev/null || echo CPU)"
+  cpu=$(printf '%s' "$cpu" | sed 's/  */ /g;s/ *$//')
+  cores=$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo)
+
+  mem_t=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+  mem_a=$(awk '/MemAvailable/ {print $2}' /proc/meminfo)
+  used=$(( mem_t - mem_a ))
+  pct=$(( used * 100 / mem_t ))
+  swap_t=$(awk '/SwapTotal/ {print $2}' /proc/meminfo)
+  swap_f=$(awk '/SwapFree/ {print $2}' /proc/meminfo)
+
+  read -r dt du dp < <(df -Pk / 2>/dev/null | awk 'NR==2 {gsub("%","",$5); print $2, $3, $5}')
+  [[ -z "${dt:-}" ]] && dt=0
+  [[ -z "${du:-}" ]] && du=0
+  [[ -z "${dp:-}" ]] && dp=0
+
+  iface=$(ip route 2>/dev/null | awk '/default/ {print $5; exit}')
+  lip=$(hostname -I 2>/dev/null | awk '{print $1}')
+
+  FETCH_INFO=()
+  FETCH_INFO+=("$(printf '%s%s%s@%s%s%s' "$B$MAG" "$user" "$R" "$B$CYAN" "$host" "$R")")
+  FETCH_INFO+=("$(printf '%s%s%s' "$D" "$(printf '─%.0s' $(seq 1 $(( ${#user} + ${#host} + 1 ))))" "$R")")
+
+  info_row "OS"       "$os $arch"
+  info_row "Kernel"   "$kernel"
+  info_row "Uptime"   "$up  ${D}·${R} load $load"
+  info_row "Shell"    "$sh_name"
+  info_row "Terminal" "$term"
+  info_row "Packages" "$pkgs"
+  info_row "CPU"      "$cpu  ${D}($cores cores)${R}"
+  info_row "Memory"   "$(bar "$pct" 12) $(kb_human "$used") / $(kb_human "$mem_t")  ${pct}%"
+  if (( swap_t > 0 )); then
+    local spct=$(( (swap_t - swap_f) * 100 / swap_t ))
+    info_row "Swap" "$(bar "$spct" 12) $(kb_human $(( swap_t - swap_f ))) / $(kb_human "$swap_t")  ${spct}%"
+  else
+    info_row "Swap" "${D}none${R}"
+  fi
+  info_row "Disk /"   "$(bar "$dp" 12) $(kb_human "$du") / $(kb_human "$dt")  ${dp}%"
+
+  if [[ -n "${iface:-}" ]]; then
+    info_row "Network"  "$iface  ${D}·${R} $lip"
+  else
+    info_row "Network"  "${lip:-N/A}"
+  fi
+
+  if have docker; then
+    dock=$(timeout 2 docker ps -q 2>/dev/null | wc -l)
+    (( dock > 0 )) && info_row "Docker" "$((dock)) running"
+  fi
+
+  if (( net )); then
+    pub=$(public_ip)
+    info_row "Public IP" "$pub"
+  fi
+
+  local pal="" c blk
+  if [[ -n "$BLUE" ]]; then
+    for c in 196 202 208 214 220 226 190 118 82 46 47 51 45 39 33 27; do
+      printf -v blk '\e[48;5;%sm  ' "$c"
+      pal+="$blk"
+    done
+    pal+="$R"
+  else
+    pal=""
+  fi
+  FETCH_INFO+=("")
+  [[ -n "$pal" ]] && FETCH_INFO+=("$pal")
+  FETCH_INFO+=("$(printf '%sblue %sv%s%s' "$D" "$B$CYAN" "$VERSION" "$R")")
+
+  local -a disp_logo=("${LOGO_LINES[@]}" "$LOGO_TAG")
+  local i plain pad w=0 max nlog=${#disp_logo[@]} ninfo=${#FETCH_INFO[@]}
+  for plain in "${disp_logo[@]}"; do (( ${#plain} > w )) && w=${#plain}; done
+  w=$(( w + 4 ))
+  max=$(( nlog > ninfo ? nlog : ninfo ))
+
+  printf '\n'
+  if (( show_logo )); then
+    for (( i=0; i<max; i++ )); do
+      if (( i < nlog )); then
+        plain="${disp_logo[$i]}"
+        if [[ "$plain" == "$LOGO_TAG" ]]; then
+          printf '%s%s%s' "$D" "$plain" "$R"
+        else
+          print_gradient "$plain"
+        fi
+        pad=$(( w - ${#plain} ))
+        (( pad < 0 )) && pad=0
+        printf '%*s' "$pad" ''
+      fi
+      printf '%s\n' "${FETCH_INFO[$i]:-}"
+    done
+  else
+    for i in "${FETCH_INFO[@]}"; do
+      printf '  %s\n' "$i"
+    done
+  fi
+  printf '\n'
+}
+
+# ------------------------------------------------------------ third party ----
+BLUEKVM_URL="https://raw.githubusercontent.com/siddhantpashte123-hub/BKUEKVM-/main/installer/install.sh"
+VPSMGR_URL="https://raw.githubusercontent.com/siddhantpashte123-hub/vps-deploy-ment/main/install.sh"
+
+cmd_apps() {
+  step "Apps — one-shot installers"
+  printf '  %s%-12s%s %s\n' "$B$CYAN" "bluekvm" "$R" "KVM / VPS panel installer"
+  printf '               %s%s%s\n' "$D" "$BLUEKVM_URL" "$R"
+  printf '  %s%-12s%s %s\n' "$B$CYAN" "vpsmanager" "$R" "VPS deploy manager (noir installer)"
+  printf '               %s%s%s\n' "$D" "$VPSMGR_URL" "$R"
+  printf '\n'
+  note "Install: blue install <app>   |   e.g. sudo blue install bluekvm"
+}
+
+cmd_app_bluekvm() {
+  require_root; need_root
+  step "bluekvm — KVM / VPS panel"
+  note "$BLUEKVM_URL"
+  confirm "bluekvm install karna hai?" || return 0
+  local t=/tmp/bluekvm-installer.sh
+  run_task "Installer download kar rahe hain" curl -fsSL -m 120 -o "$t" "$BLUEKVM_URL" \
+    || die "Download fail — URL reachable hai?"
+  bash -n "$t" 2>/dev/null || warn "Installer ka syntax check odd hai (phir bhi chala rahe hain)."
+  as_root bash "$t" || die "bluekvm installer fail hua."
+  ok "bluekvm installer complete."
+}
+
+cmd_app_vpsmanager() {
+  require_root; need_root
+  step "vpsmanager — VPS deploy manager"
+  note "$VPSMGR_URL"
+  confirm "vpsmanager install karna hai?" || return 0
+  local t=/tmp/noir-install.sh
+  run_task "Installer download kar rahe hain" curl -fsSL -m 120 -o "$t" "$VPSMGR_URL" \
+    || die "Download fail — URL reachable hai?"
+  bash -n "$t" 2>/dev/null || warn "Installer ka syntax check odd hai (phir bhi chala rahe hain)."
+  as_root bash "$t" || die "vpsmanager installer fail hua."
+  ok "vpsmanager installer complete."
+}
+
+# --------------------------------------------------------- system info -------
+fmt_uptime() {
+  local s=${1%%.*} d h m
+  d=$((s/86400)); h=$((s%86400/3600)); m=$((s%3600/60))
+  (( d > 0 )) && printf '%dd ' "$d"
+  (( h > 0 )) && printf '%dh ' "$h"
+  printf '%dm' "$m"
+}
+
+kb_human() {
+  awk -v k="${1:-0}" 'BEGIN{
+    if (k >= 1048576) printf "%.1f GiB", k/1048576;
+    else if (k >= 1024) printf "%.0f MiB", k/1024;
+    else printf "%d KiB", k;
+  }'
+}
+
+public_ip() {
+  local svc ip
+  for svc in "https://ifconfig.io/ip" "https://api.ipify.org" "https://ipinfo.io/ip"; do
+    ip=$(curl -4 -fsS -m 3 "$svc" 2>/dev/null | tr -d '[:space:]')
+    [[ -n "$ip" ]] && { printf '%s' "$ip"; return 0; }
+  done
+  printf 'N/A'
+}
+
+blue_panel() { cmd_fetch --no-logo; }
+
+cmd_info() { cmd_fetch "$@"; }
+
+# ------------------------------------------------------------- monitoring ----
+cmd_cpu() {
+  step "CPU"
+  if have mpstat; then mpstat 1 1; else
+    printf '%s' "$(cat /proc/loadavg 2>/dev/null)" | awk '{printf "Load avg: %s %s %s\n", $1, $2, $3}'
+  fi
+  hr
+  ps -eo pid,ppid,pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -16 || \
+    ps aux --sort=-%cpu | head -16
+}
+
+cmd_mem() {
+  step "Memory"
+  free -h 2>/dev/null || cat /proc/meminfo | head -5
+  hr
+  printf 'Top RAM users:\n'
+  ps -eo pid,pmem,rss,comm --sort=-pmem 2>/dev/null | head -12 || ps aux --sort=-%mem | head -12
+}
+
+cmd_disk() {
+  step "Disk"
+  df -hT -x tmpfs -x devtmpfs 2>/dev/null || df -h
+  hr
+  printf 'Top directories in / :\n'
+  du -xh --max-depth=1 / 2>/dev/null | sort -rh | head -12
+}
+
+cmd_ports() {
+  step "Listening ports"
+  if have ss; then
+    as_root ss -tulpn 2>/dev/null || ss -tuln
+  elif have netstat; then
+    as_root netstat -tulpn 2>/dev/null || netstat -tuln
+  else
+    pkg_install iproute2 >/dev/null 2>&1; as_root ss -tulpn
+  fi
+}
+
+cmd_services() {
+  step "Failed systemd services"
+  if have systemctl; then
+    local n
+    n=$(systemctl --failed --no-legend --no-pager 2>/dev/null | wc -l)
+    if [[ "$n" -eq 0 ]]; then ok "Koi failed service nahi 🎉"; else
+      systemctl --failed --no-pager
+    fi
+    hr
+    printf 'Total running: %s\n' "$(systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | wc -l)"
+  else
+    warn "systemd nahi hai."
+  fi
+}
+
+cmd_logs() {
+  local svc="${1:-}"
+  have journalctl || die "journalctl nahi mila."
+  if [[ -n "$svc" ]]; then
+    as_root journalctl -u "$svc" -n 100 --no-pager
+  else
+    as_root journalctl -xe -n 100 --no-pager 2>/dev/null || as_root journalctl -n 100 --no-pager
+  fi
+}
+
+cmd_top() {
+  ensure_pkg htop htop || true
+  if have htop; then htop; else top; fi
+}
+
+cmd_clean() {
+  require_root; need_root
+  confirm "Cache/old logs/docker junk clean kar dun?" || return 0
+  step "Cleaning"
+  case "$PM" in
+    apt)
+      as_root apt-get clean || true
+      as_root apt-get autoremove -y || true
+      as_root apt-get autoclean -y || true
+      ;;
+    dnf) as_root dnf clean all || true ;;
+    yum) as_root yum clean all || true ;;
+    pacman) as_root pacman -Sc --noconfirm || true ;;
+    apk) as_root apk cache clean || true ;;
+  esac
+  have journalctl && as_root journalctl --vacuum-time=3d 2>/dev/null | tail -1
+  [[ -d /tmp ]] && find /tmp -mindepth 1 -maxdepth 1 -mtime +3 -exec rm -rf {} + 2>/dev/null
+  if have docker; then
+    as_root docker system prune -af --volumes 2>/dev/null | tail -2 || true
+  fi
+  ok "Cleanup done."
+  df -h / | tail -1
+}
+
+cmd_swap() {
+  require_root; need_root
+  local size="${1:-2G}"
+  size="${size^^}"
+  [[ "$size" =~ ^[0-9]+[GM]$ ]] || die "Size galat hai. Jaise: blue swap 2G"
+  local num="${size%[GM]}" unit="${size: -1}" mb
+  if [[ "$unit" == "G" ]]; then mb=$(( num * 1024 )); else mb=$num; fi
+
+  if swapon --show 2>/dev/null | grep -q /swapfile; then
+    warn "Swapfile pehle se active hai:"; swapon --show
+    confirm "Hata ke naya banau?" || return 0
+    as_root swapoff /swapfile || true
+    as_root sed -i '\#/swapfile#d' /etc/fstab
+    as_root rm -f /swapfile
+  fi
+
+  step "Creating ${mb}MB swapfile"
+  as_root fallocate -l "${mb}M" /swapfile 2>/dev/null || \
+    as_root dd if=/dev/zero of=/swapfile bs=1M count="$mb" status=none
+  as_root chmod 600 /swapfile
+  as_root mkswap /swapfile >/dev/null
+  if ! as_root swapon /swapfile; then
+    as_root rm -f /swapfile
+    die "swapon fail — container/VPS swap support nahi de raha."
+  fi
+  grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' | as_root tee -a /etc/fstab >/dev/null
+  printf 'vm.swappiness=10\nvm.vfs_cache_pressure=50\n' | as_root tee /etc/sysctl.d/99-blue-swap.conf >/dev/null
+  as_root sysctl -q -p /etc/sysctl.d/99-blue-swap.conf 2>/dev/null || true
+  ok "Swap ready:"
+  free -h | grep -i swap
+}
+
+cmd_time() {
+  require_root; need_root
+  if [[ -z "${1:-}" ]]; then
+    step "Current time"
+    timedatectl 2>/dev/null || date
+    note "Set karne ke liye: blue time Asia/Kolkata"
+    return 0
+  fi
+  timedatectl set-timezone "$1" || die "Timezone galat hai."
+  ok "Timezone = $1"
+  date
+}
+
+cmd_hostname() {
+  require_root; need_root
+  [[ -n "${1:-}" ]] || { info "Current hostname: $(hostname)"; note "Change: blue hostname myvps"; return 0; }
+  [[ "$1" =~ ^[a-zA-Z0-9.-]+$ ]] || die "Invalid hostname."
+  as_root hostnamectl set-hostname "$1" 2>/dev/null || { as_root hostname "$1"; echo "$1" | as_root tee /etc/hostname >/dev/null; }
+  ok "Hostname = $1"
+}
+
+cmd_user() {
+  require_root; need_root
+  local act="${1:-}"; local name="${2:-}"
+  case "$act" in
+    add)
+      [[ -n "$name" ]] || die "Usage: blue user add <name>"
+      id "$name" >/dev/null 2>&1 && die "User '$name' pehle se hai."
+      as_root useradd -m -s /bin/bash "$name" || die "useradd fail."
+      if have usermod; then
+        as_root usermod -aG sudo "$name" 2>/dev/null || as_root usermod -aG wheel "$name" 2>/dev/null || true
+      fi
+      step "Password set karo"
+      as_root passwd "$name"
+      ok "User '$name' ban gaya (sudo access ke saath)."
+      info "Login: ssh $name@$(hostname -I 2>/dev/null | awk '{print $1}')"
+      ;;
+    del)
+      [[ -n "$name" ]] || die "Usage: blue user del <name>"
+      [[ "$name" == "root" ]] && die "root ko delete nahi kar sakte."
+      confirm "User '$name' aur uska home delete karna hai?" || return 0
+      as_root userdel -r "$name" && ok "User '$name' delete ho gaya." || die "userdel fail."
+      ;;
+    list|"")
+      step "Users (login shell)"
+      awk -F: '($3 == 0 || $3 >= 1000) && $7 !~ /(nologin|false)$/ {printf "  %-18s uid=%-6s home=%s\n", $1, $3, $6}' /etc/passwd
+      note "Add: blue user add <name>   Delete: blue user del <name>"
+      ;;
+    *) die "Usage: blue user [add|del|list] <name>" ;;
+  esac
+}
+
+cmd_backup() {
+  require_root; need_root
+  local src="${1:-/etc}"
+  [[ -e "$src" ]] || die "Path nahi mila: $src"
+  as_root mkdir -p "$BACKUP_DIR"
+  local out="$BACKUP_DIR/blue-$(basename "$src")-$(date +%Y%m%d-%H%M%S).tar.gz"
+  step "Backing up $src"
+  as_root tar -czpf "$out" -C "$(dirname "$src")" "$(basename "$src")" 2>/dev/null && \
+    { ok "Saved: $out"; du -h "$out" | awk '{print "Size: "$1}'; } || die "Backup fail."
+}
+
+cmd_reboot() {
+  require_root; need_root
+  confirm "Server reboot karna hai?" || return 0
+  sync
+  as_root reboot
+}
+
+# ---------------------------------------------------------------- network ----
+cmd_ip() {
+  step "Network"
+  local priv pub
+  priv=$(hostname -I 2>/dev/null)
+  printf '  %sLocal IP  :%s %s\n' "$CYAN" "$R" "${priv:-N/A}"
+  pub=$(public_ip)
+  printf '  %sPublic IP :%s %s\n' "$CYAN" "$R" "$pub"
+  if have ip; then
+    hr
+    ip -brief -4 addr show 2>/dev/null | sed 's/^/  /'
+    printf '  %sGateway   :%s %s\n' "$CYAN" "$R" "$(ip route | awk '/default/ {print $3; exit}')"
+  fi
+  printf '  %sSSH       :%s ssh %s@%s\n' "$CYAN" "$R" "${USER:-root}" "${priv%% *}"
+}
+
+cmd_speedtest() {
+  step "Speedtest"
+  if ! have speedtest; then
+    require_root; need_root
+    info "Ookla speedtest CLI install kar rahe hain..."
+    local a tgz tmp
+    a=$(arch_name)
+    tgz="ookla-speedtest-1.2.0-linux-${a}.tgz"
+    tmp=$(mktemp -d)
+    if curl -fsSL -m 60 -o "$tmp/st.tgz" "https://install.speedtest.net/app/cli/${tgz}"; then
+      tar -xzf "$tmp/st.tgz" -C "$tmp"
+      as_root install -m 0755 "$tmp/speedtest" /usr/local/bin/speedtest && ok "speedtest installed."
+    else
+      warn "Binary download fail — package route try kar rahe hain."
+      case "$PM" in
+        apt) curl -fsSL -m 60 https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.deb.sh | as_root bash >/dev/null 2>&1
+             as_root apt-get install -y speedtest >/dev/null 2>&1 || true ;;
+        dnf|yum) curl -fsSL -m 60 https://packagecloud.io/install/repositories/ookla/speedtest-cli/script.rpm.sh | as_root bash >/dev/null 2>&1
+             as_root "$PM" install -y speedtest >/dev/null 2>&1 || true ;;
+      esac
+    fi
+    rm -rf "$tmp"
+    have speedtest || die "speedtest install nahi ho paya."
+  fi
+  speedtest --accept-license --accept-gdpr
+}
+
+cmd_bench() {
+  step "Benchmark"
+  local f=/tmp/blue-bench.bin mb=512 t0 t1 dt dl
+  info "Disk write test (${mb}MB)..."
+  sync
+  t0=$(date +%s%N)
+  if dd if=/dev/zero of="$f" bs=1M count=$mb conv=fdatasync status=none 2>/dev/null; then
+    t1=$(date +%s%N); dt=$(( t1 - t0 ))
+    awk -v m=$mb -v ns=$dt 'BEGIN{ if (ns<=0) print "  Write: N/A"; else printf "  Write: %.0f MB/s\n", m/(ns/1e9) }'
+  else
+    warn "Disk write fail (/tmp me jagah?)"
+  fi
+
+  if [[ -f "$f" ]]; then
+    info "Disk read test (${mb}MB)..."
+    t0=$(date +%s%N)
+    dd if="$f" of=/dev/null bs=1M status=none 2>/dev/null
+    t1=$(date +%s%N); dt=$(( t1 - t0 ))
+    awk -v m=$mb -v ns=$dt 'BEGIN{ if (ns<=0) print "  Read : N/A"; else printf "  Read : %.0f MB/s\n", m/(ns/1e9) }'
+    rm -f "$f"
+  fi
+
+  if have curl; then
+    info "Network download test (Cloudflare)..."
+    dl=$(curl -o /dev/null -fsS -m 45 -w '%{speed_download}' \
+      "https://speed.cloudflare.com/__down?bytes=100000000" 2>/dev/null) || dl=0
+    awk -v b="${dl:-0}" 'BEGIN{ if (b+0 <= 0) print "  Down : N/A (network blocked)"; else printf "  Down : %.2f Mbps\n", b*8/1000000 }'
+  fi
+  ok "Benchmark done."
+}
+
+cmd_ping() {
+  [[ -n "${1:-}" ]] || die "Usage: blue ping <host>"
+  have ping || { require_root; need_root; ensure_pkg ping iputils-ping || true; }
+  ping -c 5 "${1}"
+}
+
+cmd_portcheck() {
+  local host="${1:-}" port="${2:-}"
+  [[ -n "$host" && -n "$port" ]] || die "Usage: blue portcheck <host> <port>"
+  info "Checking $host:$port ..."
+  if timeout 5 bash -c "cat < /dev/null > /dev/tcp/$host/$port" 2>/dev/null; then
+    ok "OPEN — $host:$port reachable hai."
+  else
+    err "CLOSED/BLOCKED — $host:$port reachable nahi."
+  fi
+}
+
+cmd_dns() {
+  local d="${1:-}"
+  [[ -n "$d" ]] || die "Usage: blue dns <domain>"
+  if ! have dig; then
+    require_root; need_root
+    ensure_pkg dig dnsutils bind-utils || true
+  fi
+  if have dig; then
+    step "DNS records for $d"
+    printf '%sA%s\n' "$CYAN" "$R";    dig +short A "$d" | sed 's/^/  /'
+    printf '%sAAAA%s\n' "$CYAN" "$R"; dig +short AAAA "$d" | sed 's/^/  /'
+    printf '%sMX%s\n' "$CYAN" "$R";   dig +short MX "$d" | sed 's/^/  /'
+    printf '%sNS%s\n' "$CYAN" "$R";   dig +short NS "$d" | sed 's/^/  /'
+    printf '%sTXT%s\n' "$CYAN" "$R";  dig +short TXT "$d" | sed 's/^/  /'
+  else
+    getent hosts "$d" || die "Resolution fail."
+  fi
+}
+
+cmd_trace() {
+  [[ -n "${1:-}" ]] || die "Usage: blue trace <host>"
+  if ! have traceroute; then
+    require_root; need_root
+    ensure_pkg traceroute traceroute || ensure_pkg tracepath iputils-tracepath || true
+  fi
+  if have traceroute; then traceroute "${1}"; elif have tracepath; then tracepath "${1}"; else die "traceroute install nahi hua."; fi
+}
+
+cmd_bbr() {
+  require_root; need_root
+  step "BBR + fq (network speed tuning)"
+  local cur
+  cur=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)
+  info "Current congestion control: $cur"
+  modprobe tcp_bbr 2>/dev/null || true
+  printf 'tcp_bbr\n' | as_root tee /etc/modules-load.d/bbr.conf >/dev/null 2>&1 || true
+
+  local f=/etc/sysctl.d/99-blue-bbr.conf
+  as_root tee "$f" >/dev/null <<'EOF'
+net.core.default_qdisc=fq
+net.ipv4.tcp_congestion_control=bbr
+net.ipv4.tcp_fastopen=3
+net.core.rmem_max=16777216
+net.core.wmem_max=16777216
+net.ipv4.tcp_rmem=4096 87380 16777216
+net.ipv4.tcp_wmem=4096 65536 16777216
+EOF
+  as_root sysctl -q -p "$f" 2>/dev/null || true
+  local now
+  now=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+  if [[ "$now" == "bbr" ]]; then
+    ok "BBR active hai 🚀"
+  else
+    warn "BBR enable nahi hua (kernel support nahi). Got: $now"
+  fi
+  sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control 2>/dev/null
+}
+
+# --------------------------------------------------------------- security ----
+cmd_firewall() {
+  require_root; need_root
+  local act="${1:-status}" arg="${2:-}"
+  if ! have ufw; then
+    confirm "ufw install karna hai?" || return 0
+    pkg_refresh >/dev/null 2>&1 || true
+    pkg_install ufw || die "ufw install fail."
+  fi
+  case "$act" in
+    status)  as_root ufw status verbose ;;
+    on)
+      as_root ufw allow 22/tcp >/dev/null 2>&1 || true
+      as_root ufw --force enable
+      as_root ufw status verbose
+      ok "Firewall ON (22/tcp allowed)."
+      ;;
+    off)     as_root ufw disable ;;
+    allow)   [[ -n "$arg" ]] || die "Usage: blue firewall allow <port>"; as_root ufw allow "$arg" ;;
+    deny)    [[ -n "$arg" ]] || die "Usage: blue firewall deny <port>";  as_root ufw deny "$arg" ;;
+    reset)   confirm "Saare ufw rules delete karna hai?" && as_root ufw --force reset ;;
+    *)       die "Usage: blue firewall status|on|off|allow <port>|deny <port>|reset" ;;
+  esac
+}
+
+cmd_ssh() {
+  local act="${1:-info}"
+  case "$act" in
+    info)
+      step "SSH info"
+      local svc_state="inactive"
+      if have systemctl; then
+        local s
+        for s in ssh sshd; do
+          if systemctl is-active --quiet "$s" 2>/dev/null; then svc_state="active ($s)"; break; fi
+        done
+      fi
+      printf '  %sService :%s %s\n' "$CYAN" "$R" "$svc_state"
+      local cfg=/etc/ssh/sshd_config
+      if [[ -r "$cfg" ]]; then
+        printf '  %sPort    :%s %s\n' "$CYAN" "$R" "$(awk '/^#?Port /{print $2; exit}' "$cfg")"
+        printf '  %sRootLogin:%s %s\n' "$CYAN" "$R" "$(awk '/^#?PermitRootLogin/{print $2; exit}' "$cfg")"
+        printf '  %sPassword:%s %s\n' "$CYAN" "$R" "$(awk '/^#?PasswordAuthentication/{print $2; exit}' "$cfg")"
+      else
+        warn "$cfg readable nahi (sudo try karo)."
+      fi
+      printf '  %sConnect :%s ssh %s@%s\n' "$CYAN" "$R" "${USER:-root}" "$(hostname -I 2>/dev/null | awk '{print $1}')"
+      printf '  %sKeys    :%s %s\n' "$CYAN" "$R" "$(ls /etc/ssh/ssh_host_*_key 2>/dev/null | wc -l) host keys"
+      note "Harden: sudo blue ssh harden   |   Port change: sudo blue ssh port 2222"
+      ;;
+    harden)
+      require_root; need_root
+      local cfg=/etc/ssh/sshd_config
+      [[ -f "$cfg" ]] || die "sshd_config nahi mila."
+      local ak="/root/.ssh/authorized_keys"
+      if [[ ! -s "$ak" ]]; then
+        die "Root ke paas SSH key nahi hai ($ak). Pehle apni public key daalo, warna lock-out ho jaoge."
+      fi
+      confirm "Password login OFF + root key-only login? (lock-out risk hai)" || return 0
+      as_root cp -a "$cfg" "${cfg}.blue.bak.$(date +%s)"
+      as_root sed -i -E 's/^#?PasswordAuthentication .*/PasswordAuthentication no/; s/^#?PermitRootLogin .*/PermitRootLogin prohibit-password/; s/^#?ChallengeResponseAuthentication .*/ChallengeResponseAuthentication no/; s/^#?KbdInteractiveAuthentication .*/KbdInteractiveAuthentication no/' "$cfg"
+      if sshd -t 2>/dev/null; then
+        as_root systemctl restart ssh 2>/dev/null || as_root systemctl restart sshd 2>/dev/null || true
+        ok "SSH hardened. Backup: ${cfg}.blue.bak.*"
+      else
+        warn "sshd config test fail — backup se restore kar rahe hain."
+        as_root cp -a "$(ls -t ${cfg}.blue.bak.* | head -1)" "$cfg"
+      fi
+      ;;
+    port)
+      require_root; need_root
+      local p="${2:-}"
+      [[ "$p" =~ ^[0-9]+$ ]] && (( p > 0 && p < 65536 )) || die "Usage: blue ssh port <1-65535>"
+      local cfg=/etc/ssh/sshd_config
+      confirm "SSH port $p karna hai? (firewall me allow karna mat bhoolna!)" || return 0
+      as_root cp -a "$cfg" "${cfg}.blue.bak.$(date +%s)"
+      if grep -qE '^#?Port ' "$cfg"; then
+        as_root sed -i -E "0,/^#?Port .*/s//Port ${p}/" "$cfg"
+      else
+        echo "Port ${p}" | as_root tee -a "$cfg" >/dev/null
+      fi
+      have ufw && as_root ufw allow "${p}/tcp" >/dev/null 2>&1
+      as_root systemctl restart ssh 2>/dev/null || as_root systemctl restart sshd 2>/dev/null || true
+      ok "SSH ab port $p pe hai."
+      ;;
+    *) die "Usage: blue ssh [info|harden|port <n>]" ;;
+  esac
+}
+
+cmd_fail2ban() {
+  require_root; need_root
+  step "Fail2ban"
+  if ! have fail2ban-client; then
+    pkg_refresh >/dev/null 2>&1 || true
+    pkg_install fail2ban || die "fail2ban install fail."
+  fi
+  local jail=/etc/fail2ban/jail.local
+  if [[ ! -f "$jail" ]]; then
+    as_root tee "$jail" >/dev/null <<'EOF'
+[DEFAULT]
+bantime  = 1h
+findtime = 10m
+maxretry = 5
+backend  = systemd
+
+[sshd]
+enabled = true
+port    = ssh
+EOF
+    ok "jail.local bana diya (sshd jail enabled)."
+  else
+    note "jail.local pehle se hai — chhed nahi ki."
+  fi
+  as_root systemctl enable --now fail2ban 2>/dev/null || as_root service fail2ban restart 2>/dev/null || true
+  as_root systemctl restart fail2ban 2>/dev/null || true
+  sleep 1
+  fail2ban-client status 2>/dev/null || warn "fail2ban status nahi mila."
+}
+
+# ----------------------------------------------------------------- stacks ----
+cmd_docker() {
+  require_root; need_root
+  step "Docker"
+  if have docker; then
+    ok "Docker pehle se installed: $(docker --version)"
+  else
+    if confirm "Docker install kar dun (get.docker.com script)?"; then
+      curl -fsSL -m 120 https://get.docker.com | as_root sh || die "Docker install fail."
+    else
+      return 0
+    fi
+  fi
+  as_root systemctl enable --now docker 2>/dev/null || true
+  if ! docker compose version >/dev/null 2>&1; then
+    pkg_install docker-compose-plugin >/dev/null 2>&1 || \
+      as_root mkdir -p /usr/local/lib/docker/cli-plugins && \
+      curl -fsSL -m 60 -o /usr/local/lib/docker/cli-plugins/docker-compose \
+        "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(arch_name)" && \
+      as_root chmod +x /usr/local/lib/docker/cli-plugins/docker-compose || true
+  fi
+  if [[ -n "${SUDO_USER:-}" ]] && ! is_root; then :; fi
+  local u="${SUDO_USER:-${USER:-}}"
+  if [[ -n "$u" && "$u" != "root" ]]; then
+    as_root usermod -aG docker "$u" 2>/dev/null && info "'$u' ko docker group me daal diya (re-login karna)."
+  fi
+  ok "Docker ready: $(docker --version 2>/dev/null)"
+  docker compose version 2>/dev/null || true
+}
+
+cmd_node() {
+  require_root; need_root
+  step "Node.js LTS"
+  local major="${1:-22}"
+  case "$PM" in
+    apt)
+      ensure_pkg curl curl ca-certificates gnupg || true
+      curl -fsSL -m 60 "https://deb.nodesource.com/setup_${major}.x" | as_root bash - >/dev/null 2>&1 || \
+        warn "NodeSource setup fail."
+      as_root apt-get install -y nodejs || die "nodejs install fail."
+      ;;
+    dnf|yum)
+      curl -fsSL -m 60 "https://rpm.nodesource.com/setup_${major}.x" | as_root bash - >/dev/null 2>&1 || true
+      as_root "$PM" install -y nodejs || die "nodejs install fail."
+      ;;
+    *) pkg_install nodejs npm || die "nodejs install fail." ;;
+  esac
+  ok "node $(node -v 2>/dev/null)  npm $(npm -v 2>/dev/null)"
+}
+
+cmd_python() {
+  require_root; need_root
+  step "Python 3"
+  case "$PM" in
+    apt) pkg_install python3 python3-pip python3-venv python3-dev build-essential ;;
+    apk) pkg_install python3 py3-pip python3-dev build-base ;;
+    *)   pkg_install python3 python3-pip ;;
+  esac && { ok "python $(python3 -V 2>&1 | awk '{print $2}')"; pip3 --version 2>/dev/null; } || die "Python install fail."
+}
+
+cmd_nginx() {
+  require_root; need_root
+  step "Nginx"
+  pkg_refresh >/dev/null 2>&1 || true
+  pkg_install nginx || die "nginx install fail."
+  as_root systemctl enable --now nginx 2>/dev/null || as_root systemctl start nginx 2>/dev/null || true
+  as_root nginx -t 2>/dev/null && ok "nginx chalu hai." || warn "nginx config check dekho."
+  if have ss; then as_root ss -tulpn 2>/dev/null | grep -E ':80|:443' || true; fi
+  info "Config: /etc/nginx/ | Site: /var/www/html"
+}
+
+cmd_tools() {
+  require_root; need_root
+  step "Essential tools"
+  local list=(curl wget git unzip zip tar nano vim htop jq net-tools dnsutils tmux screen neofetch)
+  [[ "$PM" == "apk" ]] && list=(curl wget git unzip zip tar nano vim htop jq net-tools bind-tools tmux screen)
+  [[ "$PM" == "dnf" || "$PM" == "yum" ]] && list=(curl wget git unzip zip tar nano vim-enhanced htop jq net-tools bind-utils tmux screen)
+  pkg_refresh >/dev/null 2>&1 || true
+  for p in "${list[@]}"; do
+    if pkg_has "$p"; then
+      printf '  %s→%s %s\n' "$CYAN" "$R" "$p"
+      pkg_install "$p" >/dev/null 2>&1 && printf '    %s✓%s\n' "$GREEN" "$R" || printf '    %s✗ skip%s\n' "$RED" "$R"
+    fi
+  done
+  ok "Tools setup done."
+}
+
+# ----------------------------------------------------------------- doctor ----
+cmd_doctor() {
+  step "Blue doctor — health check"
+  local issues=0
+
+  # disk
+  local used
+  used=$(df -Pk / | awk 'NR==2 {gsub("%","",$5); print $5}')
+  if (( used >= 90 )); then err "Disk ${used}% full — 'blue clean' chalao."; ((issues++))
+  elif (( used >= 75 )); then warn "Disk ${used}% — thoda tight hai."; else ok "Disk ${used}% used."; fi
+
+  # ram
+  local mt ma pct
+  mt=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+  ma=$(awk '/MemAvailable/ {print $2}' /proc/meminfo)
+  pct=$(( (mt-ma)*100/mt ))
+  if (( pct >= 90 )); then err "RAM ${pct}% used. 'blue mem' dekho."; ((issues++))
+  elif (( pct >= 75 )); then warn "RAM ${pct}% used."; else ok "RAM ${pct}% used."; fi
+
+  # swap
+  local st
+  st=$(awk '/SwapTotal/ {print $2}' /proc/meminfo)
+  if (( st == 0 )); then warn "Swap nahi hai — 'blue swap 2G' se banao."; ((issues++))
+  else ok "Swap $(kb_human "$st") available."; fi
+
+  # load
+  local l1 cores
+  l1=$(awk '{print $1}' /proc/loadavg)
+  cores=$(nproc 2>/dev/null || echo 1)
+  awk -v l="$l1" -v c="$cores" 'BEGIN{exit !(l > c*1.5)}' && { warn "Load ($l1) cores ($cores) se zyada."; ((issues++)); } \
+    || ok "Load $l1 / $cores cores."
+
+  # services
+  if have systemctl; then
+    local failed
+    failed=$(systemctl --failed --no-legend --no-pager 2>/dev/null | wc -l)
+    if (( failed > 0 )); then err "$failed failed service — 'blue services'."; ((issues++)); else ok "Koi failed service nahi."; fi
+  fi
+
+  # firewall
+  if have ufw; then
+    if ufw status 2>/dev/null | grep -q "Status: active"; then ok "Firewall active."; else warn "Firewall off — 'blue firewall on'."; ((issues++)); fi
+  else warn "ufw nahi hai — 'blue firewall on' se setup karo."; ((issues++)); fi
+
+  # ssh root login
+  if [[ -r /etc/ssh/sshd_config ]]; then
+    if grep -qE '^PermitRootLogin yes' /etc/ssh/sshd_config; then
+      warn "Root SSH login allowed — 'blue ssh harden' dekho."; ((issues++))
+    else ok "Root SSH login restricted."; fi
+  else
+    note "sshd_config readable nahi (root ke bina skip)."
+  fi
+
+  # updates
+  if [[ "$PM" == "apt" ]] && have apt-get; then
+    local n
+    n=$(apt-get -s upgrade 2>/dev/null | grep -c '^Inst ' || true)
+    if (( n > 0 )); then warn "$n pending updates — 'blue update'."; ((issues++)); else ok "System up to date."; fi
+  fi
+
+  # time
+  if have timedatectl; then
+    timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -q yes && ok "Clock synced (NTP)." || warn "NTP sync nahi hai."
+  fi
+
+  hr
+  if (( issues == 0 )); then ok "Sab kuch theek hai 🎉"; else warn "$issues cheez dhyan maang rahi hain."; fi
+}
+
+# --------------------------------------------------------------- self/update --
+cmd_self_update() {
+  local url="${RAW}/blue" tmp
+  step "Self update"
+  tmp=$(mktemp)
+  if curl -fsSL -m 60 -o "$tmp" "$url"; then
+    local newv
+    newv=$(grep -m1 '^VERSION=' "$tmp" | cut -d'"' -f2)
+    if [[ -z "$newv" ]]; then err "Downloaded file galat lag raha hai."; rm -f "$tmp"; return 1; fi
+    if [[ "$newv" == "$VERSION" ]]; then ok "Already latest (v$VERSION)."; rm -f "$tmp"; return 0; fi
+    as_root install -m 0755 "$tmp" /usr/local/bin/blue || {
+      err "Install fail (write permission?). 'sudo blue self-update' try karo."; rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+    ok "Updated: v$VERSION → v$newv"
+  else
+    err "Download fail: $url"
+    return 1
+  fi
+}
+
+# ------------------------------------------------------------------ menu ----
+cmd_menu() {
+  if [[ ! -t 0 ]]; then cmd_help; return 0; fi
+
+  local os up mt ma dp host
+  host=$(hostname 2>/dev/null || echo '-')
+  os=$(pretty_os)
+  up=$(fmt_uptime "$(awk '{print $1}' /proc/uptime 2>/dev/null || echo 0)")
+  mt=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+  ma=$(awk '/MemAvailable/ {print $2}' /proc/meminfo)
+  dp=$(df -Pk / 2>/dev/null | awk 'NR==2 {gsub("%","",$5); print $5}')
+  [[ -z "${dp:-}" ]] && dp=0
+
+  logo
+  printf '\n  %s%s%s  %s· %s · up %s · RAM %s%% · disk %s%%%s\n' \
+    "$B$CYAN" "$host" "$R" "$D" "$os" "$up" "$(( (mt - ma) * 100 / mt ))" "$dp" "$R"
+  printf '  %sblue ❯ kya karna hai?  (number chuno, 0 = exit)%s\n' "$D" "$R"
+
+  local labels=(
+    "bluefetch — system panel"
+    "Update packages (apt update/upgrade)"
+    "Install package ya app"
+    "Health check (doctor)"
+    "CPU / RAM / Disk"
+    "Open ports"
+    "Clean junk / free space"
+    "Network info (IP)"
+    "Speedtest"
+    "Benchmark (disk + net)"
+    "BBR speed tuning"
+    "Firewall (ufw)"
+    "SSH info / harden"
+    "Install bluekvm"
+    "Install vpsmanager"
+    "Docker"
+    "Node.js LTS"
+    "Nginx"
+    "Essential tools"
+    "Backup /etc"
+    "Swap 2G"
+  )
+  local actions=(
+    "fetch"
+    "update"
+    "install_prompt"
+    "doctor"
+    "status"
+    "ports"
+    "clean"
+    "ip"
+    "speedtest"
+    "bench"
+    "bbr"
+    "firewall"
+    "ssh"
+    "app_bluekvm"
+    "app_vpsmanager"
+    "docker"
+    "node"
+    "nginx"
+    "tools"
+    "backup /etc"
+    "swap 2G"
+  )
+
+  printf '\n'
+  local i=1 one
+  for one in "${labels[@]}"; do
+    printf '   %s%2d%s  %s\n' "$CYAN" "$i" "$R" "$one"
+    i=$(( i + 1 ))
+  done
+  printf '   %s 0%s  %sExit%s\n' "$CYAN" "$R" "$D" "$R"
+
+  local choice action pkg
+  while true; do
+    printf '\n  %sblue ❯ %s' "$B$BLUE" "$R"
+    read -r choice || { printf '\n'; return 0; }
+    [[ -z "$choice" || "$choice" == "0" ]] && { printf '\n'; return 0; }
+    if [[ ! "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#labels[@]} )); then
+      warn "1-${#labels[@]} ke beech number daalo."
+      continue
+    fi
+
+    action="${actions[choice-1]}"
+    case "$action" in
+      fetch)    cmd_fetch ;;
+      status)   cmd_cpu; cmd_mem; cmd_disk ;;
+      install_prompt)
+        printf '  package / app name: '
+        read -r pkg || return 0
+        [[ -n "$pkg" ]] && cmd_install $pkg
+        ;;
+      app_bluekvm)    cmd_app_bluekvm ;;
+      app_vpsmanager) cmd_app_vpsmanager ;;
+      "backup /etc")  cmd_backup /etc ;;
+      "swap 2G")      cmd_swap 2G ;;
+      *)              "cmd_$action" ;;
+    esac
+
+    printf '\n  %spress enter to continue...%s' "$D" "$R"
+    read -r _ || return 0
+    printf '\n'
+  done
+}
+
+# ============================================================ ENTRYPOINT =====
+
+init_colors
+
+parse_global() {
+  local -a rest=()
+  local a
+  for a in "$@"; do
+    case "$a" in
+      -y|--yes)    ASSUME_YES=1 ;;
+      --no-color)  export NO_COLOR=1; init_colors ;;
+      -v|--version) cmd_version; exit 0 ;;
+      -h|--help)   cmd_help; exit 0 ;;
+      *)           rest+=("$a") ;;
+    esac
+  done
+  ARGS=()
+  (( ${#rest[@]} )) && ARGS=("${rest[@]}")
+  return 0
+}
+
+main() {
+  parse_global "$@"
+  setup_privileges
+  detect_pm
+
+  local cmd="${ARGS[0]:-menu}"
+  CMD_ARGS=()
+  (( ${#ARGS[@]} > 1 )) && CMD_ARGS=("${ARGS[@]:1}")
+
+  case "$cmd" in
+    help|-h|--help)            cmd_help ;;
+    version|ver|-v|--version)  cmd_version ;;
+    update|up)                 cmd_update ;;
+    upgrade|full-upgrade)      cmd_upgrade ;;
+    install|add)               cmd_install "${CMD_ARGS[@]}" ;;
+    remove|rm|uninstall)       cmd_remove "${CMD_ARGS[@]}" ;;
+    search)                    cmd_search "${CMD_ARGS[@]}" ;;
+    neofetch|nf)               cmd_neofetch ;;
+    fetch|bluefetch|bf)        cmd_fetch "${CMD_ARGS[@]}" ;;
+    apps|app)                  cmd_apps ;;
+    bluekvm|kvm)               cmd_app_bluekvm ;;
+    vpsmanager|vpsm|noir)      cmd_app_vpsmanager ;;
+    info|sysinfo|system)       cmd_info "${CMD_ARGS[@]}" ;;
+    doctor|check|health)       cmd_doctor ;;
+    cpu)                       cmd_cpu ;;
+    mem|memory|ram)            cmd_mem ;;
+    disk|storage)              cmd_disk ;;
+    ports|portlist)            cmd_ports ;;
+    services|svc)              cmd_services ;;
+    logs|log)                  cmd_logs "${CMD_ARGS[@]}" ;;
+    top|htop)                  cmd_top ;;
+    clean|cleanup)             cmd_clean ;;
+    swap)                      cmd_swap "${CMD_ARGS[@]}" ;;
+    time|timezone)             cmd_time "${CMD_ARGS[@]}" ;;
+    hostname)                  cmd_hostname "${CMD_ARGS[@]}" ;;
+    user|users)                cmd_user "${CMD_ARGS[@]}" ;;
+    backup)                    cmd_backup "${CMD_ARGS[@]}" ;;
+    reboot)                    cmd_reboot ;;
+    ip|net)                    cmd_ip ;;
+    speedtest|speed)           cmd_speedtest ;;
+    bench|benchmark)           cmd_bench ;;
+    ping)                      cmd_ping "${CMD_ARGS[@]}" ;;
+    portcheck|pcheck)          cmd_portcheck "${CMD_ARGS[@]}" ;;
+    dns)                       cmd_dns "${CMD_ARGS[@]}" ;;
+    trace|traceroute)          cmd_trace "${CMD_ARGS[@]}" ;;
+    bbr)                       cmd_bbr ;;
+    firewall|fw)               cmd_firewall "${CMD_ARGS[@]}" ;;
+    ssh)                       cmd_ssh "${CMD_ARGS[@]}" ;;
+    fail2ban|f2b)              cmd_fail2ban ;;
+    docker)                    cmd_docker ;;
+    node|nodejs)               cmd_node "${CMD_ARGS[@]}" ;;
+    python|py)                 cmd_python ;;
+    nginx)                     cmd_nginx ;;
+    tools|essentials)          cmd_tools ;;
+    menu|ui)                   cmd_menu ;;
+    self-update|upgrade-self)  cmd_self_update ;;
+    *)  err "Command nahi mila: '$cmd'"; echo; cmd_help; exit 1 ;;
+  esac
+}
+
+main "$@"

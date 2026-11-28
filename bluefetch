@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# ==============================================================================
+#  bluefetch — blue ka premium system fetch
+#  Ye ek chhota wrapper hai; asli kaam `blue fetch` karta hai.
+#  Usage: bluefetch [--no-logo] [--net] [--compact]
+# ==============================================================================
+if command -v blue >/dev/null 2>&1; then
+  exec blue fetch "$@"
+fi
+for p in /usr/local/bin/blue /usr/bin/blue "${HOME:-/root}/.local/bin/blue"; do
+  [[ -x "$p" ]] && exec "$p" fetch "$@"
+done
+{
+  echo "bluefetch: 'blue' nahi mila."
+  echo "Install karo: curl -fsSL https://raw.githubusercontent.com/siddhantpashte123-hub/blue/main/install.sh | sudo bash"
+} >&2
+exit 1
